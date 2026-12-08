@@ -29,12 +29,12 @@ TARGETS = [
 ]
 
 
-def run(cmd, cwd=None, check=True, env=None):
+def run(cmd, cwd=None, check=True, env=None, timeout=None):
     e = os.environ.copy()
     e["GIT_TERMINAL_PROMPT"] = "0"
     if env:
         e.update(env)
-    return subprocess.run(cmd, cwd=cwd, check=check, capture_output=True, text=True, env=e)
+    return subprocess.run(cmd, cwd=cwd, check=check, capture_output=True, text=True, env=e, timeout=timeout)
 
 
 def ensure_repo_and_pages(t):
@@ -133,21 +133,29 @@ def upload_release_zips(t):
 
     def upload_one(zp: Path):
         mb = zp.stat().st_size / (1024 * 1024)
-        for attempt in range(1, 4):
+        per_timeout = max(90, int(mb * 2.5))
+        last_err = ""
+        for attempt in range(1, 5):
             t0 = time.time()
-            r = run(
-                ["gh", "release", "upload", tag, str(zp), "--repo", repo, "--clobber"],
-                check=False,
-            )
-            dt = time.time() - t0
-            if r.returncode == 0:
-                return True, zp.name, mb, dt, ""
+            try:
+                r = run(
+                    ["gh", "release", "upload", tag, str(zp), "--repo", repo, "--clobber"],
+                    check=False,
+                    timeout=per_timeout,
+                )
+                dt = time.time() - t0
+                if r.returncode == 0:
+                    return True, zp.name, mb, dt, ""
+                last_err = (r.stderr or r.stdout)[-200:]
+            except subprocess.TimeoutExpired:
+                last_err = f"timeout after {per_timeout}s (attempt {attempt})"
+                print(f"    [RETRY] {zp.name}: {last_err}", flush=True)
             time.sleep(2 * attempt)
-        return False, zp.name, mb, 0.0, (r.stderr or r.stdout)[-200:]
+        return False, zp.name, mb, 0.0, last_err
 
     done = 0
     failed = []
-    with ThreadPoolExecutor(max_workers=3) as ex:
+    with ThreadPoolExecutor(max_workers=2) as ex:
         futs = [ex.submit(upload_one, zp) for zp in to_upload]
         for fut in as_completed(futs):
             ok, name, mb, dt, err = fut.result()
